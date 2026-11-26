@@ -5,6 +5,8 @@
   避免 SQLite 的 "database is locked" 与写写冲突。
 - 开启 WAL，读写互不阻塞。
 - 月报/配对表为预计算结果，查询接口只读取这些表，不重扫 source_records。
+- 短信核查同样使用版本化预计算表（verification_*），查询不重扫原始日志；
+  换版的全课次扫描只在写事务外进行，写事务内只做版本元数据切换。
 """
 from __future__ import annotations
 
@@ -59,6 +61,64 @@ CREATE TABLE IF NOT EXISTS monthly_report (
     pairing_ids       TEXT NOT NULL DEFAULT '',   -- 逗号分隔的 pairings.id
     PRIMARY KEY (report_month, channel)
 );
+
+-- ---------------------------------------------------------------------------
+-- 按课次短信核查（版本化名单 + 预计算结果，查询只读预计算表，不重扫日志）
+-- ---------------------------------------------------------------------------
+
+-- 全局数据版：每批改报在同一写事务内 +1，核查结果以它标注新鲜度
+CREATE TABLE IF NOT EXISTS kv_meta (
+    key    TEXT PRIMARY KEY,
+    value  INTEGER NOT NULL
+);
+
+-- 一个课次的一个核查版（名单快照 + 窗口 + 预计算状态/结果元数据）
+CREATE TABLE IF NOT EXISTS verification_versions (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id     TEXT NOT NULL,
+    version        INTEGER NOT NULL,            -- 课次内严格递增，>0
+    window_start   INTEGER NOT NULL,            -- UTC 秒，含起
+    window_end     INTEGER NOT NULL,            -- UTC 秒，不含止
+    status         TEXT NOT NULL CHECK (status IN ('building', 'active', 'superseded')),
+    data_seq       INTEGER,                     -- 结果对应的全局数据版；未算出为 NULL
+    computed_at    INTEGER,
+    created_at     INTEGER NOT NULL,
+    UNIQUE (session_id, version)
+);
+
+-- 同一课次至多一个现行（active）版
+CREATE UNIQUE INDEX IF NOT EXISTS idx_verify_one_active
+    ON verification_versions (session_id) WHERE status = 'active';
+
+-- 版本化名单：每人只归一组（sms=短信组 / silent=静默组）
+CREATE TABLE IF NOT EXISTS verification_roster (
+    version_rowid  INTEGER NOT NULL REFERENCES verification_versions(id),
+    student_id     TEXT NOT NULL,
+    grp            TEXT NOT NULL CHECK (grp IN ('sms', 'silent')),
+    PRIMARY KEY (version_rowid, student_id)
+);
+
+-- 漏发：短信组且窗内未见短信发送记录的学员
+CREATE TABLE IF NOT EXISTS verification_missing (
+    version_rowid  INTEGER NOT NULL REFERENCES verification_versions(id),
+    student_id     TEXT NOT NULL,
+    PRIMARY KEY (version_rowid, student_id)
+);
+
+-- 核查命中/异常记录：窗内短信提醒的记录号按名单归属分开列
+-- grp=sms：名单内短信组的正常发送；silent：静默组误发；outside：名单外误发
+CREATE TABLE IF NOT EXISTS verification_hits (
+    version_rowid  INTEGER NOT NULL REFERENCES verification_versions(id),
+    record_id      TEXT NOT NULL,
+    student_id     TEXT NOT NULL,
+    grp            TEXT NOT NULL CHECK (grp IN ('sms', 'silent', 'outside')),
+    PRIMARY KEY (version_rowid, record_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_verify_hits_lookup
+    ON verification_hits (version_rowid, grp, student_id);
+CREATE INDEX IF NOT EXISTS idx_verify_versions_session
+    ON verification_versions (session_id, status);
 """
 
 

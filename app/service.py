@@ -22,6 +22,7 @@ from typing import Iterable
 from .config import ATTRIBUTION_WINDOW_SECONDS
 from .database import write_transaction
 from .models import BatchRecord
+from . import verification as verify_service
 
 
 class BatchRejected(Exception):
@@ -227,6 +228,13 @@ def apply_batch(records: list[BatchRecord]) -> tuple[int, list[str]]:
         affected_cells = _pairing_cells_for_sessions(conn, affected_keys)
         affected_cells |= _reminder_cells_for_sessions(conn, affected_keys)
 
+        # 4.1) 核查增量维护的写入前上下文：受影响课次现行版的窗内旧短信记录。
+        #      必须在落库前收集，删除/更正后旧状态就查不到了。
+        verify_context = verify_service.collect_verify_context(conn, affected_keys)
+
+        # 推进全局数据版（核查结果新鲜度标记），与本批改报在同一事务生效
+        verify_service.advance_data_seq(conn)
+
         # 5) 落来源记录。删除前先解除配对引用（外键约束），
         #    第 6 步会按受影响课次重新归因
         for rec in records:
@@ -273,6 +281,10 @@ def apply_batch(records: list[BatchRecord]) -> tuple[int, list[str]]:
             cell = _rebuild_pairing_for_session(conn, student_id, session_id)
             if cell is not None:
                 affected_cells.add(cell)
+
+        # 6.1) 同一事务内增量维护受影响课次的现行核查版（只点查受影响学员，
+        #      不重扫全课提醒）；building 版不在此维护，启用前统一重算
+        verify_service.maintain_active_versions(conn, verify_context)
 
         # 写入后再收集提醒格（新增提醒所在的月-渠道此时才能查到），
         # 连同新配对格，与第 4 步记下的旧配对格一起整格重建
